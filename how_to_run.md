@@ -102,15 +102,6 @@ javac /path/to/yamato-skill-test/Solution.java
 java -cp /path/to/yamato-skill-test Solution first /path/to/yamato-skill-test/first_normalization_input.txt /path/to/yamato-skill-test/first_normalization_output.txt
 ```
 
-## Automated tests
-
-Compile and run the no-dependency test suite:
-
-```bash
-javac --release 11 Solution.java SolutionTest.java
-java SolutionTest
-```
-
 ## Memory and specification notes
 
 - First normalization reads and writes incrementally with `BufferedReader` and `BufferedWriter`.

@@ -83,17 +83,6 @@ fruit	apple:banana:banana
 pet	dog
 ```
 
-## Tests
-
-Compile and run the no-dependency test suite:
-
-```bash
-javac --release 11 Solution.java SolutionTest.java
-java SolutionTest
-```
-
-The suite validates sample behavior, boundaries, validation failures, duplicate preservation, empty values, output safety, and round trips.
-
 ## Character encoding and characters
 
 - Input and output use UTF-8 as Java character encoding.

@@ -102,21 +102,6 @@ javac /path/to/yamato-skill-test/Solution.java
 java -cp /path/to/yamato-skill-test Solution first /path/to/yamato-skill-test/first_normalization_input.txt /path/to/yamato-skill-test/first_normalization_output.txt
 ```
 
-## テストおよび仕様に関する注意
-
-- テストは、Windows 11、Ubuntu 22.04 LTS、Amazon Corretto 11および17で実施されています。
-- 仕様は、ユニコード13.0に基づく正規化および逆正規化のアルゴリズムに従っています。
-- 追加の依存関係はなく、標準のJavaライブラリのみを使用しています。
-
-## 自動テスト
-
-外部ライブラリを使用せず、次のコマンドでテストをコンパイルして実行します。
-
-```bash
-javac --release 11 Solution.java SolutionTest.java
-java SolutionTest
-```
-
 ## メモリ管理と仕様上の注意
 
 - 第一正規化は`BufferedReader`と`BufferedWriter`を使用して、入力と出力を逐次処理します。
