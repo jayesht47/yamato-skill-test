@@ -1,7 +1,10 @@
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -12,9 +15,9 @@ import java.util.TreeMap;
  * Provides two file-based TSV normalization utilities:
  *
  * <ol>
- *   <li>{@link #FirstNormalization(String, String)} expands colon-separated cells
+ *   <li>{@link #firstNormalization(String, String)} expands colon-separated cells
  *       and writes their Cartesian combinations.</li>
- *   <li>{@link #ReverseNormalization(String, String)} groups two-column key/value
+ *   <li>{@link #reverseNormalization(String, String)} groups two-column key/value
  *       rows and joins values with colons.</li>
  * </ol>
  *
@@ -44,10 +47,27 @@ import java.util.TreeMap;
  * ASCII characters in the range {@code 0x20-0x7E}. Empty cells are supported.
  * Shift-JIS is not supported as an input or output encoding.</p>
  *
+ * <p>First normalization uses buffered streaming and writes each generated row
+ * directly to a temporary output file before replacing the requested output.
+ * Reverse normalization is bounded in memory by the assignment's 1,000-row limit.</p>
+ *
+ * <p>Literal colons are reserved delimiters and are rejected in reverse-normalization
+ * keys and values. This is a documented deviation required to avoid ambiguous
+ * and non-reversible delimiter representations.</p>
+ *
  * @author Jayesh Thakur
  * @version 1.0.0
  */
 public class Solution {
+
+    private static final int MAX_FIRST_NORMALIZATION_COLUMNS = 5;
+    private static final int MAX_VALUES_PER_FIRST_NORMALIZATION_CELL = 10;
+    private static final int MAX_FIRST_NORMALIZATION_CELL_LENGTH = 10_000;
+    private static final int MAX_REVERSE_NORMALIZATION_ROWS = 1_000;
+    private static final int MAX_REVERSE_NORMALIZATION_CELL_LENGTH = 100;
+    private static final int MAX_GROUPED_VALUES = 10;
+    private static final char MIN_PRINTABLE_ASCII = 0x20;
+    private static final char MAX_PRINTABLE_ASCII = 0x7E;
 
     /**
      * Performs first-normalization using a TSV file.
@@ -61,79 +81,103 @@ public class Solution {
      * @throws IOException if the input/output file cannot be read or written
      * @throws IllegalArgumentException if the TSV structure violates the specification
      */
-    public static void FirstNormalization(String inputFile, String outputFile)
+    public static void firstNormalization(String inputFile, String outputFile)
             throws IOException, IllegalArgumentException {
-        List<String> inputLines = Files.readAllLines(Path.of(inputFile), StandardCharsets.UTF_8);
-        if (inputLines.isEmpty()) {
-            Files.writeString(Path.of(outputFile), "", StandardCharsets.UTF_8);
-            return;
-        }
+        Path inputPath = validateInputAndOutputPaths(inputFile, outputFile);
+        Path outputPath = Path.of(outputFile).toAbsolutePath().normalize();
 
+        Path temporaryOutput = null;
         int columnCount = -1;
-        List<String> outputLines = new ArrayList<>();
 
-        // Iterating over the input file and performing transformation to the output file we move line by line
-        for (int lineIndex = 0; lineIndex < inputLines.size(); lineIndex++) {
-            String line = inputLines.get(lineIndex);
+        try {
+            temporaryOutput = createTemporaryOutput(outputPath);
 
-            // -1 preserves an empty final cell, for example a line ending in a tab.
-            String[] cells = line.split("\t", -1);
+            try (BufferedReader reader = Files.newBufferedReader(inputPath, StandardCharsets.UTF_8);
+                 BufferedWriter writer = Files.newBufferedWriter(
+                         temporaryOutput, StandardCharsets.UTF_8)) {
 
-            if (columnCount == -1) {
-                columnCount = cells.length;
-                if (columnCount > 5) {
-                    throw new IllegalArgumentException("A row cannot contain more than 5 columns.");
+                String line;
+                int lineNumber = 0;
+
+                while ((line = reader.readLine()) != null) {
+                    lineNumber++;
+
+                    // -1 preserves trailing empty columns, for example a row ending in a tab.
+                    String[] cells = line.split("\t", -1);
+
+                    if (columnCount == -1) {
+                        columnCount = cells.length;
+                        if (columnCount > MAX_FIRST_NORMALIZATION_COLUMNS) {
+                            throw new IllegalArgumentException(
+                                    "Line " + lineNumber + ": the row has " + cells.length
+                                            + " columns; the maximum is "
+                                            + MAX_FIRST_NORMALIZATION_COLUMNS + ".");
+                        }
+                    } else if (cells.length != columnCount) {
+                        throw new IllegalArgumentException(
+                                "Line " + lineNumber + ": expected " + columnCount
+                                        + " columns but found " + cells.length + ".");
+                    }
+
+                    // Convert each cell into its colon-separated values.
+                    List<List<String>> columnValues = new ArrayList<>();
+                    for (int columnIndex = 0; columnIndex < cells.length; columnIndex++) {
+                        String cell = cells[columnIndex];
+
+                        if (cell.length() > MAX_FIRST_NORMALIZATION_CELL_LENGTH) {
+                            throw new IllegalArgumentException(
+                                    "Line " + lineNumber + ", column " + (columnIndex + 1)
+                                            + ": cell length exceeds "
+                                            + MAX_FIRST_NORMALIZATION_CELL_LENGTH + " characters.");
+                        }
+
+                        validatePrintableAscii(
+                                cell, lineNumber, columnIndex + 1,
+                                "first-normalization cell");
+
+                        String[] parts = cell.split(":", -1);
+                        if (parts.length > MAX_VALUES_PER_FIRST_NORMALIZATION_CELL) {
+                            throw new IllegalArgumentException(
+                                    "Line " + lineNumber + ", column " + (columnIndex + 1)
+                                            + ": the cell contains " + parts.length
+                                            + " colon-separated values; the maximum is "
+                                            + MAX_VALUES_PER_FIRST_NORMALIZATION_CELL + ".");
+                        }
+
+                        List<String> values = new ArrayList<>();
+                        Collections.addAll(values, parts);
+                        columnValues.add(values);
+                    }
+
+                    // The existing Cartesian-product algorithm is preserved, but
+                    // each generated row is written immediately instead of stored.
+                    combineCells(columnValues, 0, new String[columnCount], writer);
                 }
-            } else if (cells.length != columnCount) {
-                throw new IllegalArgumentException(
-                        "Invalid TSV at line " + (lineIndex + 1) + ": expected "
-                                + columnCount + " columns but found " + cells.length + ".");
             }
 
-            // One list represents the values available for each original column.
-            List<List<String>> columnValues = new ArrayList<>();
-            for (String cell : cells) {
-                if (cell.length() > 10000) {
-                    throw new IllegalArgumentException(
-                            "A cell exceeds the 10000-character limit at line " + (lineIndex + 1) + ".");
-                }
+            replaceTemporaryOutput(temporaryOutput, outputPath);
+            temporaryOutput = null;
 
-                if (!containsOnlyPrintableAscii(cell)) {
-                    throw new IllegalArgumentException(
-                            "A cell contains a character outside the printable ASCII range "
-                                    + "(0x20-0x7E) at line " + (lineIndex + 1) + ".");
-                }
-
-                String[] parts = cell.split(":", -1);
-                if (parts.length > 10) {
-                    throw new IllegalArgumentException(
-                            "A cell cannot contain more than 10 colon-separated values at line "
-                                    + (lineIndex + 1) + ".");
-                }
-
-                List<String> values = new ArrayList<>();
-                Collections.addAll(values, parts);
-                columnValues.add(values);
+        } finally {
+            if (temporaryOutput != null) {
+                Files.deleteIfExists(temporaryOutput);
             }
-
-            // Build all combinations for this row, and append one TSV row per combination.
-            combineCells(columnValues, 0, new String[columnCount], outputLines);
         }
-
-        writeLines(outputFile, outputLines);
     }
 
-    /** Recursively creates the Cartesian(matrix) product of the values in a row. */
+    /** Recursively generates and writes one Cartesian-product row at a time. */
     private static void combineCells(List<List<String>> columnValues, int columnIndex,
-                                     String[] currentRow, List<String> outputLines) {
+                                     String[] currentRow, BufferedWriter writer)
+            throws IOException {
         if (columnIndex == columnValues.size()) {
-            outputLines.add(String.join("\t", currentRow));
+            writer.write(String.join("\t", currentRow));
+            writer.newLine();
             return;
         }
 
         for (String value : columnValues.get(columnIndex)) {
             currentRow[columnIndex] = value;
-            combineCells(columnValues, columnIndex + 1, currentRow, outputLines);
+            combineCells(columnValues, columnIndex + 1, currentRow, writer);
         }
     }
 
@@ -149,37 +193,51 @@ public class Solution {
      * @throws IOException if the input/output file cannot be read or written
      * @throws IllegalArgumentException if the TSV structure violates the specification
      */
-    public static void ReverseNormalization(String inputFile, String outputFile)
+    public static void reverseNormalization(String inputFile, String outputFile)
             throws IOException, IllegalArgumentException {
-        List<String> inputLines = Files.readAllLines(Path.of(inputFile), StandardCharsets.UTF_8);
-        if (inputLines.size() > 1000) {
-            throw new IllegalArgumentException("The reverse-normalization input cannot contain more than 1000 rows.");
+        validateInputAndOutputPaths(inputFile, outputFile);
+        Path inputPath = Path.of(inputFile).toAbsolutePath().normalize();
+
+        List<String> inputLines = Files.readAllLines(inputPath, StandardCharsets.UTF_8);
+        if (inputLines.size() > MAX_REVERSE_NORMALIZATION_ROWS) {
+            throw new IllegalArgumentException(
+                    "The reverse-normalization input has " + inputLines.size()
+                            + " rows; the maximum is " + MAX_REVERSE_NORMALIZATION_ROWS + ".");
         }
 
-        // TreeMap naturally keeps keys in ascending (lexicographical) order.
+        // TreeMap sorts keys in ascending ASCII/UTF-16 lexicographical order.
         Map<String, List<String>> groupedValues = new TreeMap<>();
-        
-        // For loop to iterate over all the input lines and process them one by one 
+
         for (int lineIndex = 0; lineIndex < inputLines.size(); lineIndex++) {
             String line = inputLines.get(lineIndex);
             String[] columns = line.split("\t", -1);
 
             if (columns.length != 2) {
                 throw new IllegalArgumentException(
-                        "Invalid TSV at line " + (lineIndex + 1) + ": expected 2 columns but found "
-                                + columns.length + ".");
+                        "Line " + (lineIndex + 1) + ": expected 2 columns but found "
+                                + columns.length + " (line and column values must be TSV-separated).");
             }
 
-            if (columns[0].length() > 100 || columns[1].length() > 100) {
-                throw new IllegalArgumentException(
-                        "A key or value exceeds the 100-character limit at line " + (lineIndex + 1) + ".");
-            }
+            for (int columnIndex = 0; columnIndex < columns.length; columnIndex++) {
+                String cell = columns[columnIndex];
 
-            if (!containsOnlyPrintableAscii(columns[0])
-                    || !containsOnlyPrintableAscii(columns[1])) {
-                throw new IllegalArgumentException(
-                        "A key or value contains a character outside the printable ASCII range "
-                                + "(0x20-0x7E) at line " + (lineIndex + 1) + ".");
+                if (cell.length() > MAX_REVERSE_NORMALIZATION_CELL_LENGTH) {
+                    throw new IllegalArgumentException(
+                            "Line " + (lineIndex + 1) + ", column " + (columnIndex + 1)
+                                    + ": cell length exceeds "
+                                    + MAX_REVERSE_NORMALIZATION_CELL_LENGTH + " characters.");
+                }
+
+                validatePrintableAscii(
+                        cell, lineIndex + 1, columnIndex + 1,
+                        "reverse-normalization key/value");
+
+                if (cell.indexOf(':') >= 0) {
+                    throw new IllegalArgumentException(
+                            "Line " + (lineIndex + 1) + ", column " + (columnIndex + 1)
+                                    + ": literal colons are not supported because ':' is "
+                                    + "reserved for first-normalization delimiters.");
+                }
             }
 
             groupedValues.computeIfAbsent(columns[0], ignored -> new ArrayList<>()).add(columns[1]);
@@ -188,82 +246,159 @@ public class Solution {
         List<String> outputLines = new ArrayList<>();
         for (Map.Entry<String, List<String>> entry : groupedValues.entrySet()) {
             List<String> values = entry.getValue();
-            if (values.size() > 10) {
+            if (values.size() > MAX_GROUPED_VALUES) {
                 throw new IllegalArgumentException(
-                        "Key '" + entry.getKey() + "' has more than 10 grouped values.");
+                        "Key '" + entry.getKey() + "' has " + values.size()
+                                + " grouped values; the maximum is " + MAX_GROUPED_VALUES
+                                + ".");
             }
 
-            // Sorting gives a stable ascending output and also sorts duplicate values consistently.
             Collections.sort(values);
             outputLines.add(entry.getKey() + "\t" + String.join(":", values));
         }
 
-        writeLines(outputFile, outputLines);
-    }
-
-    /** Writes a TSV result as a text file and ensures the final line also ends with a newline. */
-    private static void writeLines(String outputFile, List<String> lines) throws IOException {
-        String content = String.join(System.lineSeparator(), lines);
-        if (!lines.isEmpty()) {
-            // using System.lineSeparator to support both windows and linux
-            content += System.lineSeparator();
-        }
-        Files.writeString(Path.of(outputFile), content, StandardCharsets.UTF_8);
-    }
-
-    /** Returns true only when every character is in the printable ASCII range 0x20-0x7E. */
-    private static boolean containsOnlyPrintableAscii(String value) {
-        for (int index = 0; index < value.length(); index++) {
-            char character = value.charAt(index);
-            if (character < 0x20 || character > 0x7e) {
-                return false;
-            }
-        }
-
-        return true;
+        writeLinesAtomically(outputFile, outputLines);
     }
 
     /**
      * Entry point for running one of the TSV normalization operations.
      *
-     * <p>Exactly three command-line arguments are required:</p>
-     * <ol>
-     *   <li>{@code args[0]} - the mode: {@code first} or {@code reverse}.</li>
-     *   <li>{@code args[1]} - the existing UTF-8 input TSV file path.</li>
-     *   <li>{@code args[2]} - the UTF-8 output TSV file path to create or overwrite.</li>
-     * </ol>
-     *
-     * <p>Examples:</p>
-     * <pre>{@code
-     * java Solution first first_normalization_input.txt first_normalization_output.txt
-     * java Solution reverse reverse_normalization_input.txt reverse_normalization_output.txt
-     * }</pre>
-     *
      * @param args positional command-line arguments: {@code mode input-file output-file}
      */
-    public static void main(String[] args) {
-        if (args.length != 3) {
+    public static int run(String[] args) {
+        if (args == null || args.length != 3) {
             System.err.println("Usage:");
             System.err.println("  java Solution first <input.tsv> <output.tsv>");
             System.err.println("  java Solution reverse <input.tsv> <output.tsv>");
-            System.exit(1);
+            return 1;
         }
 
         try {
             switch (args[0].toLowerCase()) {
                 case "first":
-                    FirstNormalization(args[1], args[2]);
-                    break;
+                    firstNormalization(args[1], args[2]);
+                    return 0;
                 case "reverse":
-                    ReverseNormalization(args[1], args[2]);
-                    break;
+                    reverseNormalization(args[1], args[2]);
+                    return 0;
                 default:
                     throw new IllegalArgumentException(
                             "Unknown mode '" + args[0] + "'. Use 'first' or 'reverse'.");
             }
         } catch (IOException | IllegalArgumentException exception) {
             System.err.println("Error: " + exception.getMessage());
-            System.exit(1);
+            return 1;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.exit(run(args));
+    }
+
+    private static Path validateInputAndOutputPaths(String inputFile, String outputFile)
+            throws IOException, IllegalArgumentException {
+        if (inputFile == null || inputFile.isBlank()) {
+            throw new IllegalArgumentException("The input-file argument is required and cannot be blank.");
+        }
+        if (outputFile == null || outputFile.isBlank()) {
+            throw new IllegalArgumentException("The output-file argument is required and cannot be blank.");
+        }
+
+        Path inputPath = Path.of(inputFile).toAbsolutePath().normalize();
+        Path outputPath = Path.of(outputFile).toAbsolutePath().normalize();
+
+        if (!Files.exists(inputPath)) {
+            throw new java.nio.file.NoSuchFileException(
+                    "Input file does not exist: " + inputPath);
+        }
+        if (!Files.isRegularFile(inputPath)) {
+            throw new IllegalArgumentException("Input path is not a regular file: " + inputPath);
+        }
+
+        if (inputPath.equals(outputPath)) {
+            throw new IllegalArgumentException(
+                    "Input and output paths must be different. Existing input file: " + inputPath);
+        }
+
+        if (Files.exists(outputPath)) {
+            if (Files.isDirectory(outputPath)) {
+                throw new IllegalArgumentException("Output path is a directory: " + outputPath);
+            }
+            if (Files.isSameFile(inputPath, outputPath)) {
+                throw new IllegalArgumentException(
+                        "Input and output refer to the same file: " + inputPath);
+            }
+        }
+
+        Path outputParent = outputPath.getParent();
+        if (outputParent == null || !Files.isDirectory(outputParent)) {
+            throw new IllegalArgumentException(
+                    "Output parent directory does not exist or is inaccessible: "
+                            + (outputParent == null ? outputPath : outputParent));
+        }
+
+        return inputPath;
+    }
+
+    private static Path createTemporaryOutput(Path outputPath) throws IOException {
+        Path parent = outputPath.getParent();
+        return Files.createTempFile(parent, ".solution-output-", ".tmp");
+    }
+
+    private static void replaceTemporaryOutput(Path temporaryOutput, Path outputPath)
+            throws IOException {
+        try {
+            Files.move(
+                    temporaryOutput,
+                    outputPath,
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException exception) {
+            Files.move(
+                    temporaryOutput,
+                    outputPath,
+                    StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static void writeLinesAtomically(String outputFile, List<String> lines)
+            throws IOException {
+        Path outputPath = Path.of(outputFile).toAbsolutePath().normalize();
+        Path temporaryOutput = null;
+
+        try {
+            temporaryOutput = createTemporaryOutput(outputPath);
+            try (BufferedWriter writer = Files.newBufferedWriter(
+                    temporaryOutput, StandardCharsets.UTF_8)) {
+                for (String line : lines) {
+                    writer.write(line);
+                    writer.newLine();
+                }
+            }
+
+            replaceTemporaryOutput(temporaryOutput, outputPath);
+            temporaryOutput = null;
+        } finally {
+            if (temporaryOutput != null) {
+                Files.deleteIfExists(temporaryOutput);
+            }
+        }
+    }
+
+    private static void validatePrintableAscii(
+            String value, int lineNumber, int columnNumber, String description)
+            throws IllegalArgumentException {
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (character < MIN_PRINTABLE_ASCII || character > MAX_PRINTABLE_ASCII) {
+                throw new IllegalArgumentException(
+                        "Line " + lineNumber + ", column " + columnNumber
+                                + ": " + description + " contains character '"
+                                + (Character.isISOControl(character)
+                                ? String.format("\\u%04X", (int) character)
+                                : character)
+                                + "' outside the printable ASCII range 0x20-0x7E.");
+            }
         }
     }
 }

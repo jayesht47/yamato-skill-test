@@ -18,7 +18,7 @@ Relative input and output paths are resolved from the terminal's current directo
 
 ## Prerequisites
 
-Install a Java JDK 25 or a compatible JDK.
+Install Java 11 or a newer JDK. Java 11 compatibility was verified with `javac --release 11 Solution.java`.
 
 Check Java and compile:
 
@@ -101,4 +101,24 @@ java -cp "E:\exams\yamato-skill-test" Solution first "E:\exams\yamato-skill-test
 javac /path/to/yamato-skill-test/Solution.java
 java -cp /path/to/yamato-skill-test Solution first /path/to/yamato-skill-test/first_normalization_input.txt /path/to/yamato-skill-test/first_normalization_output.txt
 ```
+
+## Automated tests
+
+Compile and run the no-dependency test suite:
+
+```bash
+javac --release 11 Solution.java SolutionTest.java
+java SolutionTest
+```
+
+## Memory and specification notes
+
+- First normalization reads and writes incrementally with `BufferedReader` and `BufferedWriter`.
+- Generated combinations are written directly; input/output row count does not determine retained memory usage.
+- Reverse normalization remains in memory because it is limited to 1,000 input rows.
+- Literal colons are rejected in reverse-normalization keys and values because colons are reserved delimiters and custom escaping is not specified.
+- Keys are sorted in ascending order and values are sorted within each key.
+- Duplicate values are retained.
+- Empty keys and values are supported. An empty value is represented naturally during grouping, such as `:coke`.
+- Reverse normalization followed by first normalization restores normalized data but may change original row order.
 
